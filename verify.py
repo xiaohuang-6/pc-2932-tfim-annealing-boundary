@@ -2,9 +2,12 @@
 """Pure Python 3 stdlib verifier for PC-002932 (coherent TFIM quantum annealing)."""
 import cmath
 import gzip
+import hashlib
 import json
 import math
+import re
 import shutil
+import statistics
 import sys
 import tempfile
 from pathlib import Path
@@ -19,6 +22,8 @@ PROD_GRID = [
 ]
 DENSE_SNAPS = [0.10, 0.25, 0.40, 0.50, 0.60, 0.65, 0.70, 0.75, 0.85, 0.92, 1.00]
 ORIG_SNAPS = [0.25, 0.50, 0.65, 0.75, 0.85, 1.00]
+TAS16 = [0.5, 1.0, 2.0, 4.0, 8.0, 16.0]
+QL_PAT = re.compile(r"^WARNING: QL iteration limit reached at l=([0-3])$")
 
 
 def require(cond, msg):
@@ -38,9 +43,23 @@ def finite_tree(x):
     return True
 
 
-def load_gz(sub_dir, name):
-    with gzip.open(sub_dir / name, "rt", encoding="utf-8") as fh:
+def load_gz(path):
+    with gzip.open(path, "rt", encoding="utf-8") as fh:
         return json.load(fh)
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sign_test_p(k, n):
+    m = min(k, n - k)
+    tail = sum(math.comb(n, i) for i in range(m + 1)) / (2 ** n)
+    return min(1.0, 2.0 * tail)
 
 
 def min_chi_first(curve, eps, key, fallback):
@@ -55,6 +74,27 @@ def min_chi_tail(curve, eps, key, fallback):
         if all(row[key] <= eps for row in curve[i:]):
             return curve[i]["chi"]
     return fallback
+
+
+def check_manifest(sub_dir):
+    mf = sub_dir / "MANIFEST.sha256"
+    require(mf.is_file(), "missing MANIFEST.sha256")
+    entries = {}
+    for line in mf.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        digest, rel = line.split()
+        entries[rel] = digest
+    actual = sorted(
+        str(p.relative_to(sub_dir))
+        for p in sub_dir.rglob("*")
+        if p.is_file() and p.name != "MANIFEST.sha256"
+    )
+    require(sorted(entries.keys()) == actual, f"MANIFEST file list mismatch: {sorted(entries.keys())} vs {actual}")
+    for rel, exp in entries.items():
+        got = sha256_file(sub_dir / rel)
+        require(got == exp, f"SHA-256 mismatch for {rel}: {got} != {exp}")
+    return len(entries)
 
 
 def check_runs(runs, norm_guard, snaps, require_z2_zero=False, require_z2_broken=False):
@@ -161,13 +201,11 @@ def exact_2q_midpoint(ta, steps=4000):
         a = -s
         b = -2.0 * (1.0 - s)
         om = math.hypot(a, b)
-        # exp(-i h (a Z + b X)) = cos(h*om) I - i sin(h*om)/om * (a Z + b X)
         co = math.cos(h * om)
         si = -1j * math.sin(h * om) / om
         nv0 = (co + si * a) * v0 + (si * b) * v1
         nv1 = (si * b) * v0 + (co - si * a) * v1
         v0, v1 = nv0, nv1
-    # Full 2-qubit density matrix rho_A = Psi Psi^dagger, Psi = [[v0, v1], [v1, v0]] / sqrt(2)
     r00 = 0.5 * (abs(v0) ** 2 + abs(v1) ** 2)
     r01 = 0.5 * (v0 * v1.conjugate() + v1 * v0.conjugate())
     disc = abs(r01)
@@ -233,17 +271,31 @@ def exact_8q_trotter2(ta, hz_field=0.0, steps=400):
     return ez, ex, max_mz
 
 
+def count_nonmono(runs, field):
+    return sum(
+        any(r["trunc_curve"][i + 1][field] > r["trunc_curve"][i][field] + 1e-12 for i in range(len(r["trunc_curve"]) - 1))
+        for r in runs
+    )
+
+
 def run_verify(sub_dir, quiet=False):
-    prod = load_gz(sub_dir, "results_v2.json.gz")
-    dtc = load_gz(sub_dir, "dt_check.json.gz")
-    abl = load_gz(sub_dir, "ablation.json.gz")
-    eref = load_gz(sub_dir, "exact_ref.json.gz")
-    smoke = load_gz(sub_dir, "smoke_v2.json.gz")
-    pilot = load_gz(sub_dir, "pilot_v2.json.gz")
+    n_manifest = check_manifest(sub_dir)
+    arch = sub_dir / "audit_archive"
+
+    prod = load_gz(sub_dir / "results_v2.json.gz")
+    dtc = load_gz(sub_dir / "dt_check.json.gz")
+    abl = load_gz(sub_dir / "ablation.json.gz")
+    sabl = load_gz(sub_dir / "seed_ablation_n16.json.gz")
+    eref = load_gz(sub_dir / "exact_ref.json.gz")
+    smoke = load_gz(sub_dir / "smoke_v2.json.gz")
+    pilot = load_gz(sub_dir / "pilot_v2.json.gz")
+    orig = load_gz(arch / "results_orig.json.gz")
+    v1 = load_gz(arch / "results_v1.json.gz")
 
     for name, obj in [
         ("results_v2", prod), ("dt_check", dtc), ("ablation", abl),
-        ("exact_ref", eref), ("smoke_v2", smoke), ("pilot_v2", pilot),
+        ("seed_ablation_n16", sabl), ("exact_ref", eref), ("smoke_v2", smoke),
+        ("pilot_v2", pilot), ("results_orig", orig), ("results_v1", v1),
     ]:
         require(obj["problem_id"] == "PC-002932", f"problem_id {name}")
         require(finite_tree(obj), f"nonfinite {name}")
@@ -297,11 +349,52 @@ def run_verify(sub_dir, quiet=False):
     require(len(abl_sym) == 72 and len(abl_z2b) == 25, "ablation split")
     check_runs(abl_sym, 1e-4, DENSE_SNAPS, require_z2_zero=True)
     check_runs(abl_z2b, 1e-4, DENSE_SNAPS, require_z2_broken=True)
-    tor_fm = [r for r in abl_sym if r["topology"] == "2d_torus_fm" and r["t_a"] == 16.0][0]
-    tor_sg1 = [r for r in abl_sym if r["topology"] == "2d_torus_sg" and r["seed"] == 1 and r["t_a"] == 16.0][0]
-    require(tor_sg1["final_S1"] > 2.0 * tor_fm["final_S1"], "torus frustration amplification")
+    abl_idx = {(r["topology"], r["seed"], r["t_a"]): r for r in abl_sym}
+    tor_fm16 = abl_idx[("2d_torus_fm", 0, 16.0)]
+    tor_sg0_16 = abl_idx[("2d_torus_sg", 0, 16.0)]
+    tor_sg1_16 = abl_idx[("2d_torus_sg", 1, 16.0)]
+    r4_fm0_16 = abl_idx[("rrg4_fm", 0, 16.0)]
+    r4_sg0_16 = abl_idx[("rrg4_sg", 0, 16.0)]
+    r4_fm1_16 = abl_idx[("rrg4_fm", 1, 16.0)]
+    r4_sg1_16 = abl_idx[("rrg4_sg", 1, 16.0)]
+    r6_fm0_16 = abl_idx[("rrg6_fm", 0, 16.0)]
+    r6_sg0_16 = abl_idx[("rrg6_sg", 0, 16.0)]
+    require(tor_sg1_16["final_S1"] / tor_fm16["final_S1"] > 2.1, "torus s=1 ratio")
+    require(tor_sg0_16["final_S1"] / tor_fm16["final_S1"] > 1.8, "torus s=0 ratio")
+    require(r4_sg0_16["final_S1"] < r4_fm0_16["final_S1"], "rrg4 s=0 exception at t_a=16")
+    require(r4_sg1_16["final_S1"] > r4_fm1_16["final_S1"], "rrg4 s=1 ratio at t_a=16")
+    require(r6_sg0_16["final_S1"] > r6_fm0_16["final_S1"], "rrg6 s=0 ratio at t_a=16")
 
-    # 4. Check exact_ref, smoke, pilot
+    # 4. Check expanded 16-seed n=16 paired FM/SG ablation (486 runs)
+    require(sabl["mode"] == "seed_ablation" and sabl["dt_mult"] == 4 and len(sabl["runs"]) == 486, "seed_ablation count")
+    check_runs(sabl["runs"], 1e-4, DENSE_SNAPS, require_z2_zero=True)
+    sa_idx = {(r["topology"], r["seed"], r["t_a"]): r for r in sabl["runs"]}
+    require(len(sa_idx) == 486, "seed_ablation duplicate keys")
+    ov_keys = sorted(set(abl_idx) & set(sa_idx))
+    require(len(ov_keys) == 60, f"expected 60 overlap runs, got {len(ov_keys)}")
+    max_ov_diff = max(
+        abs(abl_idx[k][fld] - sa_idx[k][fld])
+        for k in ov_keys
+        for fld in ("final_S1", "final_S2", "final_Ez", "final_Ex", "res_energy_density")
+    )
+    require(max_ov_diff < 1e-12, f"seed_ablation vs ablation overlap mismatch {max_ov_diff}")
+    sa_summary = {}
+    for fam in ("2d_torus", "rrg4", "rrg6"):
+        for ta in TAS16:
+            rats = []
+            for s in range(16):
+                fm_r = sa_idx[(f"{fam}_fm", 0 if fam == "2d_torus" else s, ta)]
+                sg_r = sa_idx[(f"{fam}_sg", s, ta)]
+                require(fm_r["cut_edges"] == sg_r["cut_edges"], f"cut_edges mismatch {fam} s={s} ta={ta}")
+                rats.append(sg_r["final_S1"] / fm_r["final_S1"])
+            n_gt = sum(x > 1.0 for x in rats)
+            sa_summary[(fam, ta)] = (n_gt, sign_test_p(n_gt, 16), statistics.median(rats), min(rats), max(rats))
+    require(sa_summary[("2d_torus", 16.0)][0] == 16, "torus 16/16 at t_a=16")
+    require(sa_summary[("2d_torus", 0.5)][0] == 0, "torus 0/16 at t_a=0.5")
+    require(sa_summary[("rrg4", 16.0)][0] == 15, "rrg4 15/16 at t_a=16")
+    require(sa_summary[("rrg6", 16.0)][0] == 15, "rrg6 15/16 at t_a=16")
+
+    # 5. Check exact_ref, smoke, pilot
     require(len(eref["runs"]) == 7, "exact_ref count")
     check_runs([r for r in eref["runs"] if r["h_z"] == 0.0], 1e-4, DENSE_SNAPS, require_z2_zero=True)
     check_runs([r for r in eref["runs"] if r["h_z"] != 0.0], 1e-4, DENSE_SNAPS, require_z2_broken=True)
@@ -310,7 +403,7 @@ def run_verify(sub_dir, quiet=False):
     require(len(pilot["runs"]) == 1 and pilot["dt_mult"] == 1, "pilot count")
     check_runs(pilot["runs"], 1e-4, ORIG_SNAPS, require_z2_zero=True)
 
-    # 5. Pure-stdlib exact 2-qubit midpoint ODE and 8-qubit unitary Trotter-2 replays
+    # 6. Pure-stdlib exact 2-qubit midpoint ODE and 8-qubit unitary Trotter-2 replays
     r2 = [r for r in eref["runs"] if r["tag"] == "ref_2q_fm"][0]
     s1_2, s2_2, ez_2, ex_2 = exact_2q_midpoint(2.0, steps=4000)
     d2 = max(abs(s1_2 - r2["final_S1"]), abs(s2_2 - r2["final_S2"]),
@@ -326,7 +419,7 @@ def run_verify(sub_dir, quiet=False):
     d8_hz = max(abs(ez8h - r8_hz["final_Ez"]), abs(ex8h - r8_hz["final_Ex"]), abs(mz8h - r8_hz["final_max_abs_mz"]))
     require(d8_hz < 1e-4, f"8q hz=0.15 Trotter-2 mismatch {d8_hz}")
 
-    # 6. Exact 1D gauge invariance (1d_chain_sg vs 1d_chain_fm) across all n, seeds, t_a
+    # 7. Exact 1D gauge invariance (1d_chain_sg vs 1d_chain_fm) across all n, seeds, t_a
     max_gauge = 0.0
     for n, _, _, _ in PROD_GRID:
         fms = {r["t_a"]: r for r in prod["runs"] if r["n"] == n and r["topology"] == "1d_chain_fm"}
@@ -340,51 +433,183 @@ def run_verify(sub_dir, quiet=False):
         max_gauge = max(max_gauge, abs(r8_sg[fld] - r8_sym[fld]))
     require(max_gauge < 1e-10, f"1D gauge invariance broken {max_gauge}")
 
-    # 7. Threshold-hierarchy statistics on production 411 x 4 = 1644 points
+    # 8. Production FM/SG pair counts (2d_grid + 3d_cubic) and threshold hierarchy (1644 pts)
+    prod_frust_gt = 0
+    prod_frust_tot = 0
+    for n, tas, _, _ in PROD_GRID:
+        for fam in ("2d_grid", "3d_cubic"):
+            fms = {r["t_a"]: r for r in prod["runs"] if r["n"] == n and r["topology"] == f"{fam}_fm"}
+            for r in prod["runs"]:
+                if r["n"] == n and r["topology"] == f"{fam}_sg":
+                    prod_frust_tot += 1
+                    if r["final_S1"] > fms[r["t_a"]]["final_S1"] + 1e-10:
+                        prod_frust_gt += 1
+    require(prod_frust_tot == 138 and prod_frust_gt == 76, f"prod FM/SG counts {prod_frust_gt}/{prod_frust_tot}")
+
     czz_ge_fid = sum(a >= b for r in prod["runs"] for a, b in zip(r["chi_czz_tail"], r["chi_fid"]))
+    edge_le_fid = sum(a <= b for r in prod["runs"] for a, b in zip(r["chi_edge_czz_tail"], r["chi_fid"]))
     mx_le_fid = sum(a <= b for r in prod["runs"] for a, b in zip(r["chi_mx_tail"], r["chi_fid"]))
     eng_le_fid = sum(a <= b for r in prod["runs"] for a, b in zip(r["chi_eng_tail"], r["chi_fid"]))
     eng_fc_ne_tail = sum(a != b for r in prod["runs"] for a, b in zip(r["chi_eng"], r["chi_eng_tail"]))
-    require(czz_ge_fid > 1500 and eng_le_fid == 1644 and eng_fc_ne_tail > 50, "hierarchy stats")
+    mx_fc_ne_tail = sum(a != b for r in prod["runs"] for a, b in zip(r["chi_mx"], r["chi_mx_tail"]))
+    require(czz_ge_fid == 1577 and edge_le_fid == 1535 and mx_le_fid == 1633 and eng_le_fid == 1644, "hierarchy stats")
+    require(eng_fc_ne_tail == 70 and mx_fc_ne_tail == 3, "first-vs-tail mismatch counts")
+
+    # 9. Archived before/after audit verification (orig vs v1 vs v2)
+    with gzip.open(arch / "ql_warnings_orig.err.gz", "rt", encoding="utf-8") as fh:
+        ql_lines = fh.read().splitlines()
+    require(len(ql_lines) == 679, f"QL warning count {len(ql_lines)} != 679")
+    ql_hist = {}
+    for ln in ql_lines:
+        m = QL_PAT.match(ln)
+        require(m is not None, f"unexpected warning line: {ln}")
+        lv = m.group(1)
+        ql_hist[lv] = ql_hist.get(lv, 0) + 1
+    with gzip.open(arch / "solve_orig.cpp.gz", "rt", encoding="utf-8") as fh:
+        orig_src = fh.read()
+    require(len(orig_src.splitlines()) == 960, "solve_orig line count")
+    require("WARNING: QL iteration limit reached at l=" in orig_src, "solve_orig QL warning string")
+    require("if (1.0 - cum[c] < 1e-10) break;" in orig_src, "solve_orig 1e-10 early exit")
+    with gzip.open(arch / "solve_v1.cpp.gz", "rt", encoding="utf-8") as fh:
+        v1_src = fh.read()
+    require(len(v1_src.splitlines()) == 789 and "LAPACKE_zheevd" in v1_src, "solve_v1 check")
+
+    def rkey(r):
+        return (r["n"], r["topology"], r["seed"], r["t_a"])
+
+    om = {rkey(r): r for r in orig["runs"]}
+    v1m = {rkey(r): r for r in v1["runs"]}
+    v2m = {rkey(r): r for r in prod["runs"]}
+    require(len(om) == len(v1m) == len(v2m) == 411 and set(om) == set(v1m) == set(v2m), "audit archive keys")
+
+    max_ds1_o1 = max(abs(om[k]["final_S1"] - v1m[k]["final_S1"]) for k in om)
+    require(max_ds1_o1 < 5.0e-8, f"orig vs v1 |dS1|={max_ds1_o1}")
+    masked = []
+    for k in om:
+        for a, b in zip(om[k]["trunc_curve"], v1m[k]["trunc_curve"]):
+            if a["infid"] < 1e-10 and a["czz_err"] == 0.0 and b["czz_err"] > 0.0:
+                masked.append((b["czz_err"], k, a["chi"]))
+    masked.sort(reverse=True)
+    require(len(masked) == 1461 and masked[0][1] == (20, "2d_grid_sg", 1, 1) and masked[0][2] == 128, "masked zero check")
+    require(abs(masked[0][0] - 2.22668391099638e-7) < 1e-12, f"masked max {masked[0][0]}")
+
+    v1_max_norm = max(r["max_norm_err"] for r in v1["runs"])
+    v2_max_norm = max(r["max_norm_err"] for r in prod["runs"])
+    require(v1_max_norm / v2_max_norm > 1009.0, "norm reduction ratio")
+    max_ds1_12 = max(abs(v1m[k]["final_S1"] - v2m[k]["final_S1"]) for k in v1m)
+    max_dez_12 = max(abs(v1m[k]["final_Ez"] - v2m[k]["final_Ez"]) / k[0] for k in v1m)
+    max_dinf_12 = max(
+        abs(a["infid"] - b["infid"])
+        for k in v1m
+        for a, b in zip(v1m[k]["trunc_curve"], v2m[k]["trunc_curve"])
+    )
+    require(abs(max_ds1_12 - 8.190202e-4) < 1e-6, "v1-v2 max |dS1|")
+    require(abs(max_dez_12 - 5.140529e-4) < 1e-6, "v1-v2 max |dEz|/n")
+    require(abs(max_dinf_12 - 2.410076e-4) < 1e-6, "v1-v2 max |d_infid|")
+
+    kj = (18, "3d_cubic_sg", 0, 2.0)
+    ej1 = {x["chi"]: x["e_err"] for x in v1m[kj]["trunc_curve"]}[2]
+    ej2 = {x["chi"]: x["e_err"] for x in v2m[kj]["trunc_curve"]}[2]
+    require(v1m[kj]["chi_eng"][3] == 2 and v2m[kj]["chi_eng"][3] == 96, "chi_eng 2->96 jump")
+    require(ej1 < 1e-4 < ej2, "e_err(2) threshold crossing")
+
+    kd = (16, "2d_grid_sg", 2, 0.5)
+    cd1 = {x["chi"]: x for x in v1m[kd]["trunc_curve"]}[2]
+    cd2 = {x["chi"]: x for x in v2m[kd]["trunc_curve"]}[2]
+    d_dbl_czz = abs(cd1["czz_err"] - cd2["czz_err"])
+    d_dbl_inf = abs(cd1["infid"] - cd2["infid"])
+    require(abs(d_dbl_czz - 4.783330e-3) < 1e-6 and abs(d_dbl_inf - 1.055719e-6) < 1e-8, "doublet shift check")
+
+    nonm_e = count_nonmono(prod["runs"], "e_err")
+    nonm_czz = count_nonmono(prod["runs"], "czz_err")
+    require(nonm_e == 115 and nonm_czz == 92, f"nonmono counts {nonm_e}, {nonm_czz}")
+    v1_eng_ne = sum(
+        r["chi_eng"][i] != min_chi_tail(r["trunc_curve"], eps, "e_err", 1 << (r["n"] // 2))
+        for r in v1["runs"]
+        for i, eps in enumerate(EPS_LIST)
+    )
+    require(v1_eng_ne == 71, f"v1 chi_eng!=tail {v1_eng_ne}")
+
+    p_r = pilot["runs"][0]
+    v1_p = v1m[rkey(p_r)]
+    d_pilot = max(
+        max(abs(p_r[f] - v1_p[f]) for f in ("final_S1", "final_S2", "final_Ez", "res_energy_density", "max_norm_err")),
+        max(abs(a[f] - b[f]) for a, b in zip(p_r["trunc_curve"], v1_p["trunc_curve"]) for f in ("infid", "czz_err", "e_err")),
+    )
+    require(d_pilot < 1e-15, f"pilot vs v1 mismatch {d_pilot}")
 
     if not quiet:
         pr = prod["runs"]
-        print("CHECK 1/9 [PASS] Schema, finiteness, and exact grid counts: prod=411, dt_check=28, ablation=97 (72+25), exact_ref=7, smoke=16, pilot=1")
-        print(f"CHECK 2/9 [PASS] Certified spectral bounds (prod 411): max_herm={max(r['max_hermitian_err'] for r in pr):.3e}, max_tr={max(r['max_trace_err'] for r in pr):.3e}, max_pur={max(r['max_purity_err'] for r in pr):.3e}, max_eig_res={max(r['eig_residual'] for r in pr):.3e}, max_orth={max(r['orthogonality_err'] for r in pr):.3e}, max_proj={max(r['max_projection_err'] for r in pr):.3e}, min_eval={min(r['min_raw_eval'] for r in pr):.3e}")
-        print(f"CHECK 3/9 [PASS] RK4 norm guard & full-rank reconstruction (prod 411): max_norm_err={max(r['max_norm_err'] for r in pr):.4e} (<1e-4), max_full_rank_err={max(r['trunc_curve'][-1][k] for r in pr for k in ('infid','mz_err','mx_err','czz_err','edge_czz_err','e_err')):.3e}")
-        print(f"CHECK 4/9 [PASS] dt_check O(dt^5) RK4 scaling (7 worst cases, mult=1,2,4,8): norm_ratio(1->4) in [{min_r14:.2f}, {max_r14:.2f}], max|S1(4)-S1(8)|={max_s1_48:.3e}, max|dEz(4)-dEz(8)|/n={max_ez_48:.3e}")
-        print(f"CHECK 5/9 [PASS] Exact stdlib replays: 2q_midpoint_max_diff={d2:.3e}, 8q_trotter2_sym_diff={d8_sym:.3e}, 8q_trotter2_hz0.15_diff={d8_hz:.3e}")
-        print(f"CHECK 6/9 [PASS] 1D gauge invariance (1d_chain_sg vs 1d_chain_fm): max_diff={max_gauge:.3e}")
-        print(f"CHECK 7/9 [PASS] Z2 parity: prod_max|mz|={max(r['final_max_abs_mz'] for r in pr):.3e} (411/411 chi_mz=[1,1,1,1]); z2_broken_hz0.05 min|mz|={min(r['final_max_abs_mz'] for r in abl_z2b):.4f}, max|mz|={max(r['final_max_abs_mz'] for r in abl_z2b):.4f}")
-        print(f"CHECK 8/9 [PASS] Graph invariants & n=16 ablation: all components=1, all RRG strictly regular, 2d_torus_sg(s=1,ta=16) S1={tor_sg1['final_S1']:.4f} vs 2d_torus_fm S1={tor_fm['final_S1']:.4f}")
-        print(f"CHECK 9/9 [PASS] Threshold hierarchy (1644 pts): chi_czz_tail>=chi_fid={czz_ge_fid}/1644, chi_mx_tail<=chi_fid={mx_le_fid}/1644, chi_eng_tail<=chi_fid={eng_le_fid}/1644, chi_eng_first!=tail={eng_fc_ne_tail}/1644")
-        print("VERDICT: PASS (9/9 checks)")
+        sr = sabl["runs"]
+        print(f"CHECK 1/11 [PASS] Schema, finiteness, counts & MANIFEST ({n_manifest} SHA-256 entries): prod=411, dt_check=28, ablation=97 (72+25), seed_ablation=486, exact_ref=7, smoke=16, pilot=1, orig=411, v1=411")
+        print(f"CHECK 2/11 [PASS] Certified spectral bounds (prod 411): max_herm={max(r['max_hermitian_err'] for r in pr):.3e}, max_tr={max(r['max_trace_err'] for r in pr):.3e}, max_pur={max(r['max_purity_err'] for r in pr):.3e}, max_eig_res={max(r['eig_residual'] for r in pr):.3e}, max_orth={max(r['orthogonality_err'] for r in pr):.3e}, max_proj={max(r['max_projection_err'] for r in pr):.3e}, min_eval={min(r['min_raw_eval'] for r in pr):.3e}")
+        print(f"CHECK 3/11 [PASS] RK4 norm guard & full-rank reconstruction (prod 411 + seed_abl 486): prod_max_norm={v2_max_norm:.4e}, sabl_max_norm={max(r['max_norm_err'] for r in sr):.4e} (<1e-4), max_full_rank_err={max(r['trunc_curve'][-1][k] for r in pr+sr for k in ('infid','mz_err','mx_err','czz_err','edge_czz_err','e_err')):.3e}")
+        print(f"CHECK 4/11 [PASS] dt_check O(dt^5) RK4 scaling (7 worst cases, mult=1,2,4,8): norm_ratio(1->4) in [{min_r14:.2f}, {max_r14:.2f}], max|S1(4)-S1(8)|={max_s1_48:.3e}, max|dEz(4)-dEz(8)|/n={max_ez_48:.3e}")
+        print(f"CHECK 5/11 [PASS] Exact stdlib replays: 2q_midpoint_max_diff={d2:.3e}, 8q_trotter2_sym_diff={d8_sym:.3e}, 8q_trotter2_hz0.15_diff={d8_hz:.3e}")
+        print(f"CHECK 6/11 [PASS] 1D gauge invariance (1d_chain_sg vs 1d_chain_fm): max_diff={max_gauge:.3e}")
+        print(f"CHECK 7/11 [PASS] Z2 parity: prod+sabl max|mz|={max(r['final_max_abs_mz'] for r in pr+sr):.3e} (897/897 chi_mz=[1,1,1,1]); z2_broken_hz0.05 min|mz|={min(r['final_max_abs_mz'] for r in abl_z2b):.4f}, max|mz|={max(r['final_max_abs_mz'] for r in abl_z2b):.4f}")
+        print(f"CHECK 8/11 [PASS] Graph invariants & ablation FM/SG pairs: torus_s0={tor_sg0_16['final_S1']/tor_fm16['final_S1']:.4f}x, torus_s1={tor_sg1_16['final_S1']/tor_fm16['final_S1']:.4f}x, rrg4_s0={r4_sg0_16['final_S1']/r4_fm0_16['final_S1']:.4f}x, rrg4_s1={r4_sg1_16['final_S1']/r4_fm1_16['final_S1']:.4f}x, rrg6_s0={r6_sg0_16['final_S1']/r6_fm0_16['final_S1']:.4f}x; prod 2d/3d SG>FM={prod_frust_gt}/{prod_frust_tot}")
+        print(f"CHECK 9/11 [PASS] Threshold hierarchy (1644 pts): chi_czz_tail>=chi_fid={czz_ge_fid}/1644, chi_edge_czz_tail<=chi_fid={edge_le_fid}/1644, chi_mx_tail<=chi_fid={mx_le_fid}/1644, chi_eng_tail<=chi_fid={eng_le_fid}/1644, chi_eng_first!=tail={eng_fc_ne_tail}/1644 (nonmono e={nonm_e}/411, czz={nonm_czz}/411)")
+        print(f"CHECK 10/11 [PASS] 16-seed n=16 paired ablation (486 runs, 60/60 overlap max_diff={max_ov_diff:.3e}): t_a=16 SG>FM torus={sa_summary[('2d_torus',16.0)][0]}/16 (med={sa_summary[('2d_torus',16.0)][2]:.4f}x, [{sa_summary[('2d_torus',16.0)][3]:.4f},{sa_summary[('2d_torus',16.0)][4]:.4f}]), rrg4={sa_summary[('rrg4',16.0)][0]}/16 (med={sa_summary[('rrg4',16.0)][2]:.4f}x, [{sa_summary[('rrg4',16.0)][3]:.4f},{sa_summary[('rrg4',16.0)][4]:.4f}]), rrg6={sa_summary[('rrg6',16.0)][0]}/16 (med={sa_summary[('rrg6',16.0)][2]:.4f}x, [{sa_summary[('rrg6',16.0)][3]:.4f},{sa_summary[('rrg6',16.0)][4]:.4f}])")
+        print(f"CHECK 11/11 [PASS] Archived audit (orig->v1->v2): ql_warnings={len(ql_lines)} (l0={ql_hist['0']},l1={ql_hist['1']},l2={ql_hist['2']},l3={ql_hist['3']}), masked_zero_czz={len(masked)} (max={masked[0][0]:.3e}), orig_vs_v1|dS1|={max_ds1_o1:.3e}, v1_vs_v2 norm={v1_max_norm/v2_max_norm:.1f}x |dS1|={max_ds1_12:.3e} |dEz|/n={max_dez_12:.3e} |d_inf|={max_dinf_12:.3e}, jump_chi_eng=2->96 (v1_ne={v1_eng_ne}/1644), doublet_dczz={d_dbl_czz:.3e}, pilot_diff={d_pilot:.3e}")
+        print("VERDICT: PASS (11/11 checks)")
+
+
+def refresh_manifest(sub_dir):
+    entries = []
+    for p in sorted(sub_dir.rglob("*")):
+        if p.is_file() and p.name != "MANIFEST.sha256":
+            entries.append(f"{sha256_file(p)}  {p.relative_to(sub_dir)}")
+    (sub_dir / "MANIFEST.sha256").write_text("\n".join(entries) + "\n", encoding="utf-8")
 
 
 def tamper_test():
-    def write_mut(dst, fname, mutator):
-        obj = load_gz(SUB, fname)
+    def copy_sub(dst):
+        shutil.copytree(SUB, dst, dirs_exist_ok=True)
+
+    def write_mut_gz(dst, rel, mutator, update_mf=True):
+        p = dst / rel
+        obj = load_gz(p)
         mutator(obj)
-        with gzip.open(dst / fname, "wt", encoding="utf-8") as fh:
+        with gzip.open(p, "wt", encoding="utf-8") as fh:
             json.dump(obj, fh)
+        if update_mf:
+            refresh_manifest(dst)
+
+    def drop_ql_line(dst):
+        p = dst / "audit_archive/ql_warnings_orig.err.gz"
+        with gzip.open(p, "rt", encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+        with gzip.open(p, "wt", encoding="utf-8") as fh:
+            fh.write("\n".join(lines[:-1]) + "\n")
+        refresh_manifest(dst)
+
+    def corrupt_manifest(dst):
+        p = dst / "MANIFEST.sha256"
+        txt = p.read_text(encoding="utf-8")
+        p.write_text(("0" if txt[0] != "0" else "1") + txt[1:], encoding="utf-8")
 
     cases = [
-        ("T1_entropy_shift", "results_v2.json.gz", lambda o: o["runs"][0].__setitem__("final_S1", o["runs"][0]["final_S1"] + 0.01)),
-        ("T2_eig_residual", "results_v2.json.gz", lambda o: o["runs"][5].__setitem__("eig_residual", 1e-6)),
-        ("T3_chi_czz_tail", "results_v2.json.gz", lambda o: o["runs"][10]["chi_czz_tail"].__setitem__(1, o["runs"][10]["chi_czz_tail"][1] * 2)),
-        ("T4_chi_eng_first", "results_v2.json.gz", lambda o: o["runs"][12]["chi_eng"].__setitem__(3, 1 if o["runs"][12]["chi_eng"][3] != 1 else 2)),
-        ("T5_norm_guard", "results_v2.json.gz", lambda o: o["runs"][20].__setitem__("max_norm_err", 5e-4)),
-        ("T6_edge_gt_allpairs", "results_v2.json.gz", lambda o: o["runs"][30]["trunc_curve"][0].__setitem__("edge_czz_err", o["runs"][30]["trunc_curve"][0]["czz_err"] + 0.05)),
-        ("T7_gauge_invariance", "results_v2.json.gz", lambda o: next(r for r in o["runs"] if r["topology"] == "1d_chain_sg").__setitem__("final_Ez", 0.0)),
-        ("T8_dt_check_ratio", "dt_check.json.gz", lambda o: next(r for r in o["runs"] if r["tag"] == "dt_mult=4").__setitem__("max_norm_err", 1e-4)),
+        ("T1_entropy_shift", lambda d: write_mut_gz(d, "results_v2.json.gz", lambda o: o["runs"][0].__setitem__("final_S1", o["runs"][0]["final_S1"] + 0.01))),
+        ("T2_eig_residual", lambda d: write_mut_gz(d, "results_v2.json.gz", lambda o: o["runs"][5].__setitem__("eig_residual", 1e-6))),
+        ("T3_chi_czz_tail", lambda d: write_mut_gz(d, "results_v2.json.gz", lambda o: o["runs"][10]["chi_czz_tail"].__setitem__(1, o["runs"][10]["chi_czz_tail"][1] * 2))),
+        ("T4_chi_eng_first", lambda d: write_mut_gz(d, "results_v2.json.gz", lambda o: o["runs"][12]["chi_eng"].__setitem__(3, 1 if o["runs"][12]["chi_eng"][3] != 1 else 2))),
+        ("T5_norm_guard", lambda d: write_mut_gz(d, "results_v2.json.gz", lambda o: o["runs"][20].__setitem__("max_norm_err", 5e-4))),
+        ("T6_edge_gt_allpairs", lambda d: write_mut_gz(d, "results_v2.json.gz", lambda o: o["runs"][30]["trunc_curve"][0].__setitem__("edge_czz_err", o["runs"][30]["trunc_curve"][0]["czz_err"] + 0.05))),
+        ("T7_gauge_invariance", lambda d: write_mut_gz(d, "results_v2.json.gz", lambda o: next(r for r in o["runs"] if r["topology"] == "1d_chain_sg").__setitem__("final_Ez", 0.0))),
+        ("T8_dt_check_ratio", lambda d: write_mut_gz(d, "dt_check.json.gz", lambda o: next(r for r in o["runs"] if r["tag"] == "dt_mult=4").__setitem__("max_norm_err", 1e-4))),
+        ("T9_seed_abl_overlap", lambda d: write_mut_gz(d, "seed_ablation_n16.json.gz", lambda o: next(r for r in o["runs"] if r["topology"] == "2d_torus_sg" and r["seed"] == 0 and r["t_a"] == 16.0).__setitem__("final_S1", 2.0))),
+        ("T10_seed_abl_cut_pair", lambda d: write_mut_gz(d, "seed_ablation_n16.json.gz", lambda o: next(r for r in o["runs"] if r["topology"] == "rrg4_sg" and r["seed"] == 3 and r["t_a"] == 16.0).__setitem__("cut_edges", 99))),
+        ("T11_ql_warning_count", drop_ql_line),
+        ("T12_orig_masked_zero", lambda d: write_mut_gz(d, "audit_archive/results_orig.json.gz", lambda o: next(x for x in next(r for r in o["runs"] if r["n"] == 20 and r["topology"] == "2d_grid_sg" and r["seed"] == 1 and r["t_a"] == 1)["trunc_curve"] if x["chi"] == 128).__setitem__("czz_err", 2.22668391099638e-7))),
+        ("T13_manifest_sha256", corrupt_manifest),
     ]
     caught = 0
-    for label, fname, mut in cases:
+    for label, apply_mut in cases:
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
-            for p in SUB.glob("*.json.gz"):
-                shutil.copy2(p, tdp / p.name)
-            write_mut(tdp, fname, mut)
+            copy_sub(tdp)
+            apply_mut(tdp)
             try:
                 run_verify(tdp, quiet=True)
             except AssertionError as exc:

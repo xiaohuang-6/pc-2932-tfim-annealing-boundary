@@ -1,10 +1,12 @@
-CHECK 1/9 [PASS] Schema, finiteness, and exact grid counts: prod=411, dt_check=28, ablation=97 (72+25), exact_ref=7, smoke=16, pilot=1
-CHECK 2/9 [PASS] Certified spectral bounds (prod 411): max_herm=1.110e-16, max_tr=1.177e-14, max_pur=9.540e-13, max_eig_res=5.034e-15, max_orth=1.066e-13, max_proj=7.994e-15, min_eval=-1.600e-15
-CHECK 3/9 [PASS] RK4 norm guard & full-rank reconstruction (prod 411): max_norm_err=7.3759e-06 (<1e-4), max_full_rank_err=3.997e-15
-CHECK 4/9 [PASS] dt_check O(dt^5) RK4 scaling (7 worst cases, mult=1,2,4,8): norm_ratio(1->4) in [1009.91, 1020.05], max|S1(4)-S1(8)|=4.084e-07, max|dEz(4)-dEz(8)|/n=5.215e-07
-CHECK 5/9 [PASS] Exact stdlib replays: 2q_midpoint_max_diff=6.183e-08, 8q_trotter2_sym_diff=1.205e-05, 8q_trotter2_hz0.15_diff=1.107e-05
-CHECK 6/9 [PASS] 1D gauge invariance (1d_chain_sg vs 1d_chain_fm): max_diff=5.201e-12
-CHECK 7/9 [PASS] Z2 parity: prod_max|mz|=0.000e+00 (411/411 chi_mz=[1,1,1,1]); z2_broken_hz0.05 min|mz|=0.0065, max|mz|=0.4296
-CHECK 8/9 [PASS] Graph invariants & n=16 ablation: all components=1, all RRG strictly regular, 2d_torus_sg(s=1,ta=16) S1=2.2312 vs 2d_torus_fm S1=1.0274
-CHECK 9/9 [PASS] Threshold hierarchy (1644 pts): chi_czz_tail>=chi_fid=1577/1644, chi_mx_tail<=chi_fid=1633/1644, chi_eng_tail<=chi_fid=1644/1644, chi_eng_first!=tail=70/1644
-VERDICT: PASS (9/9 checks)
+CHECK 1/11 [PASS] Schema, finiteness, counts & MANIFEST (17 SHA-256 entries): prod=411, dt_check=28, ablation=97 (72+25), seed_ablation=486, exact_ref=7, smoke=16, pilot=1, orig=411, v1=411
+CHECK 2/11 [PASS] Certified spectral bounds (prod 411): max_herm=1.110e-16, max_tr=1.177e-14, max_pur=9.540e-13, max_eig_res=5.034e-15, max_orth=1.066e-13, max_proj=7.994e-15, min_eval=-1.600e-15
+CHECK 3/11 [PASS] RK4 norm guard & full-rank reconstruction (prod 411 + seed_abl 486): prod_max_norm=7.3759e-06, sabl_max_norm=6.3822e-05 (<1e-4), max_full_rank_err=4.330e-15
+CHECK 4/11 [PASS] dt_check O(dt^5) RK4 scaling (7 worst cases, mult=1,2,4,8): norm_ratio(1->4) in [1009.91, 1020.05], max|S1(4)-S1(8)|=4.084e-07, max|dEz(4)-dEz(8)|/n=5.215e-07
+CHECK 5/11 [PASS] Exact stdlib replays: 2q_midpoint_max_diff=6.183e-08, 8q_trotter2_sym_diff=1.205e-05, 8q_trotter2_hz0.15_diff=1.107e-05
+CHECK 6/11 [PASS] 1D gauge invariance (1d_chain_sg vs 1d_chain_fm): max_diff=5.201e-12
+CHECK 7/11 [PASS] Z2 parity: prod+sabl max|mz|=0.000e+00 (897/897 chi_mz=[1,1,1,1]); z2_broken_hz0.05 min|mz|=0.0065, max|mz|=0.4296
+CHECK 8/11 [PASS] Graph invariants & ablation FM/SG pairs: torus_s0=1.8553x, torus_s1=2.1718x, rrg4_s0=0.8823x, rrg4_s1=1.1773x, rrg6_s0=1.7137x; prod 2d/3d SG>FM=76/138
+CHECK 9/11 [PASS] Threshold hierarchy (1644 pts): chi_czz_tail>=chi_fid=1577/1644, chi_edge_czz_tail<=chi_fid=1535/1644, chi_mx_tail<=chi_fid=1633/1644, chi_eng_tail<=chi_fid=1644/1644, chi_eng_first!=tail=70/1644 (nonmono e=115/411, czz=92/411)
+CHECK 10/11 [PASS] 16-seed n=16 paired ablation (486 runs, 60/60 overlap max_diff=0.000e+00): t_a=16 SG>FM torus=16/16 (med=1.4881x, [1.0138,2.1718]), rrg4=15/16 (med=1.4206x, [0.8823,1.9409]), rrg6=15/16 (med=1.6386x, [0.9580,2.0298])
+CHECK 11/11 [PASS] Archived audit (orig->v1->v2): ql_warnings=679 (l0=472,l1=153,l2=51,l3=3), masked_zero_czz=1461 (max=2.227e-07), orig_vs_v1|dS1|=4.984e-08, v1_vs_v2 norm=1009.9x |dS1|=8.190e-04 |dEz|/n=5.141e-04 |d_inf|=2.410e-04, jump_chi_eng=2->96 (v1_ne=71/1644), doublet_dczz=4.783e-03, pilot_diff=1.388e-17
+VERDICT: PASS (11/11 checks)
