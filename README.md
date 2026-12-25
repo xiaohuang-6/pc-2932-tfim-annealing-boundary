@@ -1,6 +1,6 @@
 # PC-002932: Audit, Time-Step Refinement, and Controlled Ablations of Coherent TFIM Quantum Annealing
 
-**Claim:** `partial result` — audited, repaired, and 4x time-step-refined exact statevector study of the half-chain Schmidt-rank truncation boundary for coherent transverse-field Ising model (TFIM) quantum annealing on `n = 16, 18, 20` qubits across 1D chains, 2D open grids and tori, 3D rectangular-prism clusters, and non-planar random regular graphs (`z = 3, 4, 6`), plus an expanded 16-seed `n = 16` paired ferromagnetic/frustrated ablation and an explicit Z2-symmetry-breaking longitudinal-field ablation. All historical solver versions, the original eigensolver warning log, and intermediate v1 outputs are archived under `submission/audit_archive/` and checked by `verify.py`. This dataset provides exact finite-size single-cut reference curves; it does not prove a general asymptotic polynomial-time classical simulability boundary across arbitrary spatial dimensions, tensor-network ansatze (looped PEPS/BP, NQS/t-VMC), or thermodynamic system sizes.
+**Claim:** `partial result` — audited, repaired, and 4x time-step-refined exact statevector study of fidelity-optimal half-chain Schmidt-rank truncation thresholds of the final (`s = 1`) state for coherent transverse-field Ising model (TFIM) quantum annealing on `n = 16, 18, 20` qubits across 1D chains, 2D open grids and tori, 3D rectangular-prism clusters, and non-planar random regular graphs (`z = 3, 4, 6`), plus an expanded 16-seed `n = 16` paired ferromagnetic/frustrated ablation, an explicit Z2-symmetry-breaking longitudinal-field ablation, and a rank-24 Schmidt re-weighting witness (`submission/reweight_witness.json.gz`). All historical solver versions, the original eigensolver warning log, and intermediate v1 outputs are archived under `submission/audit_archive/` and checked by `verify.py`. This dataset provides exact finite-size single-cut reference curves; the observable thresholds are properties of fidelity-optimal truncation of the final (`s = 1`) state (upper bounds on the rank needed at the central cut, not lower bounds on MPS bond dimension), and the study does not establish a general asymptotic polynomial-time classical simulability boundary across arbitrary spatial dimensions, tensor-network ansatze (looped PEPS/BP, NQS/t-VMC), or thermodynamic system sizes.
 
 ## Model and Schedule
 
@@ -15,7 +15,7 @@ At `h_z = 0`, global spin-flip parity `X^{otimes n}` commutes with `H(s)` and fi
 
 ## Forensic Audit: Defects Found and Fixed (Reproducible from `submission/audit_archive/`)
 
-Every before/after claim below is verified directly by `verify.py` (Check 11/11) against the archived original solver (`solve_orig.cpp.gz`, 960 lines), its stderr log (`ql_warnings_orig.err.gz`), original results (`results_orig.json.gz`, 411 runs), intermediate MKL-repaired v1 solver (`solve_v1.cpp.gz`, 789 lines, `build_v1.sh`), and v1 results (`results_v1.json.gz`, 411 runs).
+Every before/after claim below is verified directly by `verify.py` (Check 11/12) against the archived original solver (`solve_orig.cpp.gz`, 960 lines), its stderr log (`ql_warnings_orig.err.gz`), original results (`results_orig.json.gz`, 411 runs), intermediate MKL-repaired v1 solver (`solve_v1.cpp.gz`, 789 lines, `build_v1.sh`), and v1 results (`results_v1.json.gz`, 411 runs).
 
 1. **Unreliable hand-coded eigensolver and silent zeroing (`orig -> v1`):** `solve_orig.cpp.gz` used a hand-coded Householder + implicit-shift QL routine that logged **679** `WARNING: QL iteration limit reached at l={0..3}` lines to stderr (`l=0`: 472, `l=1`: 153, `l=2`: 51, `l=3`: 3; see `ql_warnings_orig.err.gz`) without aborting. An early-exit shortcut (`if (1.0 - cum[c] < 1e-10) break;`) also wrote literal `0.0` for high-rank observable errors, masking **1,461** nonzero `czz_err` entries (up to `2.227e-7` at `n=20, 2d_grid_sg, seed=1, t_a=1, chi=128`) and **1,373** nonzero `e_err` entries (up to `4.872e-12`). Replacing the eigensolver with sequential LP64 MKL `LAPACKE_zheevd` and explicit projection at every rank (`solve_v1.cpp.gz`) agreed with `results_orig.json.gz` to `setprecision(8)` formatting (`max|dS1| = 4.984e-8`, `max|dS2| = 4.990e-8`, `max|dEz| = 4.952e-7`, `max|d_infid| = 4.991e-9`) while eliminating all QL warnings and zeroed errors.
 2. **RK4 time-step under-resolution at `eps = 1e-4` (`v1 -> v2`):** Even with `zheevd`, the nominal v1 steps (`dt = 0.012` at `n=16`, `dt = 0.01` at `n=18, 20`) reached raw norm drift `max_norm_err = 7.449e-3` (`n=16, 3d_cubic_fm, t_a=32`). Comparing `results_v1.json.gz` (`dt_mult = 1`) against `results_v2.json.gz` (`dt_mult = 4`) across all 411 production trajectories reveals errors exceeding `eps = 1e-4`: `max|dS1| = 8.190e-4` (`n=18, 3d_cubic_fm, t_a=12`), `max|dEz|/n = 5.141e-4` (`n=20, 3d_cubic_fm, t_a=16`), and `max|d_infid| = 2.410e-4` (`n=18, 3d_cubic_fm, t_a=12, chi=2`). Refining `dt` by `4x` (`dt_mult = 4`, guard `max_norm_err < 1e-4`) cut `max_norm_err` by `1,009.9x` to `7.376e-6`.
@@ -46,7 +46,7 @@ Note on near-degenerate Schmidt doublets: on `n=16, 2d_grid_sg, seed=2, t_a=0.5`
 
 Every ratio `r(1/4)` matches asymptotic RK4 `4^5 = 1024`, every `r(4/8)` equals `2^5 = 32.0`, and `dt_mult = 4` achieves `<= 5.22e-7` error (`~190x` below `eps = 1e-4`).
 
-### Peak Entanglement and Bond-Dimension Summary (`results_v2.json.gz`)
+### Peak Entanglement and Fidelity-Optimal Truncation-Threshold Summary (`results_v2.json.gz`)
 
 | `n` (`S_max`) | Topology | BFS `cut_edges` | `frustration_frac` | Peak `S_1` (`S_1/S_max`, `t_a`) | Max `chi` at `eps=1e-2` (`fid / mx_t / edge_czz_t / czz_t`) | Max `chi_czz_t(1e-4)` |
 |---|---|---|---|---|---|---|
@@ -75,7 +75,19 @@ Every ratio `r(1/4)` matches asymptotic RK4 `4^5 = 1024`, every `r(4/8)` equals 
 Two structural effects stand out:
 
 - **Finite-size `cut_edges` dominance:** `2d_grid` dips at `n=18` (`3x6`, `cut=5`, `S_1=1.899`) below `n=16` (`4x4`, `cut=6`, `S_1=2.407`), while `3d_cubic` peaks at `n=18` (`2x3x3`, `cut=11`, `S_1=3.190`) above `n=20` (`2x2x5`, `cut=6`, `S_1=2.260`). In contrast, `1d_chain` remains area-law (`S_1 <= 0.754`) while `rrg3_sg` and `rrg4_sg` grow steadily in `S_1/S_max`.
-- **Observable threshold hierarchy (`411 x 4 = 1,644` points):** `chi_czz_tail >= chi_fid` on `1,577/1,644` (`95.9%`; strictly `>` on `688`, up to `4x` larger at `(16, 3d_cubic_fm, 0, 1, eps=1e-4)` and `(20, 3d_cubic_sg, 1, 1, eps=1e-4)`: `64 vs 16`), `chi_edge_czz_tail <= chi_fid` on `1,535/1,644` (`93.4%`), `chi_mx_tail <= chi_fid` on `1,633/1,644` (`99.3%`), and `chi_eng_tail <= chi_fid` on `1,644/1,644` (`100%`).
+- **Observable threshold hierarchy (`411 x 4 = 1,644` points):** For fidelity-optimal Schmidt truncation of the final (`s = 1`) state, `chi_czz_tail >= chi_fid` holds on `1,577/1,644` (`95.9%`; strictly `>` on `688`, up to `4x` larger at `(16, 3d_cubic_fm, 0, 1, eps=1e-4)` and `(20, 3d_cubic_sg, 1, 1, eps=1e-4)`: `64 vs 16`), `chi_edge_czz_tail <= chi_fid` on `1,535/1,644` (`93.4%`), `chi_mx_tail <= chi_fid` on `1,633/1,644` (`99.3%`), and `chi_eng_tail <= chi_fid` on `1,644/1,644` (`100%`). These observable thresholds are upper bounds on the minimum Schmidt rank needed at the central cut to reproduce each observable within `eps` (not lower bounds on MPS bond dimension and not a simulability boundary).
+
+### Rank-24 Re-Weighting Witness: Observable Thresholds Are Not Lower Bounds (`reweight_witness.json.gz`)
+
+On `(n = 16, 3d_cubic_fm, seed = 0, t_a = 1, eps = 1e-3)`, fidelity-optimal truncation gives `chi_fid(1e-3) = 16` (`infid(12) = 1.379e-2 > 1e-3`, `infid(16) = 6.969e-5 <= 1e-3`) while `chi_czz(1e-3) = chi_czz_tail(1e-3) = 48` (`czz_err(48) = 1.386e-4`). At `chi = 24`, normalized fidelity-optimal truncation has `infid = 9.374e-6` yet `max_czz_err = 1.385e-3` (pairs `(1, 14)` and `(2, 13)`), `edge_czz_err = 2.269e-6`, `mx_err = 1.500e-6`, and `e_err = 1.614e-6`. Re-weighting the **same** 24 leading Schmidt pairs (`|phi(w)> = sum_{k=1}^{24} w_k |u_k>_A |v_k>_B`, `||w||_2 = 1`, exact Schmidt rank `<= 24` across the central cut, verified from scratch in pure Python 3 stdlib by `verify.py` Check 12/12):
+
+| State (Schmidt rank `<= 24`) | `infid` vs `|psi(1)>` | `max_czz_err` | `edge_czz_err` | `mx_err` | `e_err` | `mz_err` |
+|---|---|---|---|---|---|---|
+| Normalized Schmidt-24 (`results_v2`) | `9.374e-6` | `1.385e-3` | `2.269e-6` | `1.500e-6` | `1.614e-6` | `5.638e-16` |
+| Re-weighted `w_czz` (rank `24`) | `4.890e-3` | `2.778e-4` | `2.731e-4` | `2.559e-3` | `1.331e-4` | `9.888e-16` |
+| Re-weighted `w_all` (rank `24`) | `5.454e-3` | `3.066e-4` | `3.010e-4` | `3.059e-4` | `1.332e-4` | `8.512e-16` |
+
+Thus `w_czz` cuts `max_czz_err` by `5.0x` (to `2.778e-4 < 1e-3`), and `w_all` reproduces **all** tracked observables simultaneously to `<= 3.066e-4 < 1e-3` at half the rank of `chi_czz(1e-3) = 48` (at higher state infidelity `5.454e-3 > 1e-3`).
 
 ## Complete Ferromagnetic vs. Frustrated Pairing Analysis
 
@@ -166,7 +178,7 @@ Longitudinal magnetization becomes strongly nonzero (`max|mz| in [0.0065, 0.4296
 
 ## Limitations
 
-- Single-cut optimal Schmidt projections bound any MPS bond dimension across the central cut, but do **not** measure time-evolution error accumulation of TEBD/TDVP nor the cost of looped 2D/3D PEPS/belief-propagation or t-VMC/NQS ansatze.
+- **Interpretation of single-cut truncation thresholds:** By the Eckart-Young-Mirsky theorem, fidelity-optimal rank-`chi` Schmidt projection minimizes state infidelity `1 - |<psi(1)|phi>|^2` over all pure states of Schmidt rank `<= chi` across the central cut. Consequently, `chi_fid(eps)` reflects a lower bound on the central-cut MPS bond dimension required to represent the final (`s = 1`) state to fidelity `>= 1 - eps` (specifically, on our discrete rank grid, the exact minimum Schmidt rank lies strictly above the preceding grid value and at most `chi_fid(eps)`). By contrast, the observable thresholds `chi_czz`, `chi_edge_czz`, `chi_mx`, `chi_eng` (and `chi_mz` when `h_z != 0`) are properties of **fidelity-optimal truncation of the final (`s = 1`) state** — i.e., **upper bounds** on the minimum rank needed at this cut to reproduce each observable within `eps` — and are **not** lower bounds on MPS bond dimension and **not** a classical simulability boundary, because non-Schmidt-truncated states can reproduce the same observables at strictly lower rank (e.g., `submission/reweight_witness.json.gz` for `3d_cubic_fm, n=16, t_a=1, eps=1e-3`: `chi_czz = 48`, while re-weighting the 24 leading Schmidt pairs gives `max_czz_err = 2.778e-4`, or `<= 3.066e-4` across all observables simultaneously). These single-cut projections also do **not** measure time-evolution error accumulation of TEBD/TDVP nor the cost of looped 2D/3D PEPS/belief-propagation or t-VMC/NQS ansatze.
 - Finite sizes `n <= 20` show non-monotonic `S_1(t_a)` peaking near `t_a ~ 1-2` before decaying toward `ln(deg0)` in the finite-size adiabatic limit, unlike thermodynamic Kibble-Zurek growth where `xi(t_a)` grows with `t_a`.
 - `3d_cubic` clusters are quasi-1D open prisms with `avg_degree <= 3.67`, not bulk 3D degree-6 lattices.
 - Production disorder sample sizes are small (4/3/2 SG seeds at `n=16/18/20`); the expanded 16-seed paired study covers `n = 16` only; `1d_chain_sg` is unfrustrated and gauge-equivalent to `1d_chain_fm`.
@@ -186,7 +198,9 @@ submission/
   exact_ref.json.gz           # 7 exact small-system references (n=2,8,10)
   smoke_v2.json.gz            # 16 smoke trajectories (n=10, dt_mult=2)
   pilot_v2.json.gz            # 1 compatibility pilot (n=16 1d_chain_fm t_a=0.5, dt_mult=1)
-  MANIFEST.sha256             # SHA-256 checksums for all 17 files in submission/ and audit_archive/
+  reweight_witness.cpp.gz     # Extractor for top-24 Schmidt pairs of (16, 3d_cubic_fm, s=0, t_a=1)
+  reweight_witness.json.gz    # Certified rank-24 re-weighting witness (w_czz, w_all) verified in Check 12/12
+  MANIFEST.sha256             # SHA-256 checksums for all 19 files in submission/ and audit_archive/
   audit_archive/
     solve_orig.cpp.gz         # Original hand-coded Householder/QL solver (960 lines)
     ql_warnings_orig.err.gz   # Original stderr log (679 QL iteration limit warnings)
@@ -194,7 +208,7 @@ submission/
     solve_v1.cpp.gz           # Intermediate MKL LAPACKE_zheevd v1 solver (789 lines)
     build_v1.sh               # Build script for v1 solver
     results_v1.json.gz        # Intermediate v1 output (411 runs, dt_mult=1)
-verify.py                     # Pure Python 3 stdlib verifier (11 check groups + 13 --tamper-test mutations)
+verify.py                     # Pure Python 3 stdlib verifier (12 check groups + 15 --tamper-test mutations)
 verify.sh                     # Runs PYTHONDONTWRITEBYTECODE=1 python3 verify.py
 check_output.txt              # Deterministic output of verify.sh (byte-identical x2)
 log.md                        # Audit and revision chronology

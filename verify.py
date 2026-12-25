@@ -278,6 +278,110 @@ def count_nonmono(runs, field):
     )
 
 
+def fwht(a):
+    arr = list(a)
+    size = len(arr)
+    h = 1
+    while h < size:
+        step = h << 1
+        for i in range(0, size, step):
+            for j in range(i, i + h):
+                x = arr[j]
+                y = arr[j + h]
+                arr[j] = x + y
+                arr[j + h] = x - y
+        h = step
+    return arr
+
+
+def orthonorm_err(mat_r, mat_i, rows, cols):
+    max_err = 0.0
+    for k in range(rows):
+        bk = k * cols
+        for l in range(k, rows):
+            bl = l * cols
+            sr = 0.0
+            si = 0.0
+            for x in range(cols):
+                ar, ai = mat_r[bk + x], mat_i[bk + x]
+                br, bi = mat_r[bl + x], mat_i[bl + x]
+                sr += ar * br + ai * bi
+                si += ar * bi - ai * br
+            err = math.hypot(sr - (1.0 if k == l else 0.0), si)
+            if err > max_err:
+                max_err = err
+    return max_err
+
+
+def eval_schmidt_state(wit, w_r, w_i):
+    n = wit["n"]
+    chi = wit["chi_witness"]
+    m = 1 << (n // 2)
+    kB = 1 << (n - n // 2)
+    dim = m * kB
+    u_r, u_i = wit["U_re"], wit["U_im"]
+    v_r, v_i = wit["V_re"], wit["V_im"]
+    uw_r = [[u_r[k * m + a] * w_r[k] - u_i[k * m + a] * w_i[k] for a in range(m)] for k in range(chi)]
+    uw_i = [[u_r[k * m + a] * w_i[k] + u_i[k * m + a] * w_r[k] for a in range(m)] for k in range(chi)]
+    pr = [0.0] * dim
+    pi = [0.0] * dim
+    for k in range(chi):
+        ur = uw_r[k]
+        ui = uw_i[k]
+        bv = k * kB
+        for b in range(kB):
+            vr = v_r[bv + b]
+            vi = v_i[bv + b]
+            off = b * m
+            for a in range(m):
+                pr[off + a] += ur[a] * vr - ui[a] * vi
+                pi[off + a] += ur[a] * vi + ui[a] * vr
+    probs = [pr[x] * pr[x] + pi[x] * pi[x] for x in range(dim)]
+    n2 = sum(probs)
+    wh = fwht(probs)
+    mz = [wh[1 << i] / n2 for i in range(n)]
+    ex_czz = wit["exact_czz"]
+    max_czz = 0.0
+    for i in range(n):
+        for j in range(i + 1, n):
+            val = wh[(1 << i) | (1 << j)] / n2 - mz[i] * mz[j]
+            err = abs(val - ex_czz[i * n + j])
+            if err > max_czz:
+                max_czz = err
+    max_edge = 0.0
+    ez = 0.0
+    for u, v, j_val in wit["edges"]:
+        corr = wh[(1 << u) | (1 << v)] / n2
+        ez += j_val * corr
+        err = abs(corr - mz[u] * mz[v] - ex_czz[u * n + v])
+        if err > max_edge:
+            max_edge = err
+    max_mx = 0.0
+    for i in range(n):
+        bit = 1 << i
+        step = bit << 1
+        acc = 0.0
+        for base in range(0, dim, step):
+            for off in range(bit):
+                x0 = base + off
+                x1 = x0 + bit
+                acc += pr[x0] * pr[x1] + pi[x0] * pi[x1]
+        err = abs(2.0 * acc / n2 - wit["exact_mx"][i])
+        if err > max_mx:
+            max_mx = err
+    max_mz = max(abs(mz[i] - wit["exact_mz"][i]) for i in range(n))
+    e_err = abs(ez - wit["exact_Ez"]) / n
+    sig = [math.sqrt(ev) for ev in wit["evals"]]
+    wn2 = sum(a * a + b * b for a, b in zip(w_r, w_i))
+    ov_r = sum(s * a for s, a in zip(sig, w_r))
+    ov_i = sum(s * b for s, b in zip(sig, w_i))
+    infid = max(0.0, 1.0 - (ov_r * ov_r + ov_i * ov_i) / wn2)
+    return {
+        "wn2": wn2, "n2": n2, "infid": infid,
+        "czz": max_czz, "edge": max_edge, "mx": max_mx, "mz": max_mz, "e_err": e_err,
+    }
+
+
 def run_verify(sub_dir, quiet=False):
     n_manifest = check_manifest(sub_dir)
     arch = sub_dir / "audit_archive"
@@ -291,6 +395,7 @@ def run_verify(sub_dir, quiet=False):
     pilot = load_gz(sub_dir / "pilot_v2.json.gz")
     orig = load_gz(arch / "results_orig.json.gz")
     v1 = load_gz(arch / "results_v1.json.gz")
+    wit = load_gz(sub_dir / "reweight_witness.json.gz")
 
     for name, obj in [
         ("results_v2", prod), ("dt_check", dtc), ("ablation", abl),
@@ -300,6 +405,7 @@ def run_verify(sub_dir, quiet=False):
         require(obj["problem_id"] == "PC-002932", f"problem_id {name}")
         require(finite_tree(obj), f"nonfinite {name}")
         require(len(obj["runs"]) == obj["total_runs"], f"total_runs mismatch {name}")
+    require(wit["problem_id"] == "PC-002932" and finite_tree(wit), "reweight_witness header/finiteness")
 
     # 1. Exact production grid identity (411 runs, dt_mult=4)
     require(prod["mode"] == "production" and prod["dt_mult"] == 4, "prod metadata")
@@ -538,21 +644,64 @@ def run_verify(sub_dir, quiet=False):
     )
     require(d_pilot < 1e-15, f"pilot vs v1 mismatch {d_pilot}")
 
+    # 10. Rank-24 Schmidt re-weighting witness (observable thresholds are upper bounds, not lower bounds)
+    kw = (16, "3d_cubic_fm", 0, 1.0)
+    rw_ref = v2m[kw]
+    require(wit["n"] == 16 and wit["topology"] == "3d_cubic_fm" and wit["seed"] == 0 and wit["t_a"] == 1.0, "witness case")
+    require(wit["nsteps"] == rw_ref["nsteps"] and wit["chi_witness"] == 24 and rw_ref["chi_czz"][2] == 48, "witness rank/nsteps")
+    require(len(wit["edges"]) == rw_ref["num_edges"] == 28, "witness edge count")
+    require(all(j_val == -1.0 for _, _, j_val in wit["edges"]), "witness FM signs")
+    require(sum((u < 8) != (v < 8) for u, v, _ in wit["edges"]) == rw_ref["cut_edges"] == 8, "witness cut_edges")
+    evals_w = wit["evals"]
+    require(len(evals_w) == 24 and all(ev > 0.0 for ev in evals_w), "witness evals")
+    require(all(evals_w[i] >= evals_w[i + 1] for i in range(23)), "witness evals sorted")
+    m_w = 1 << 8
+    require(len(wit["U_re"]) == len(wit["U_im"]) == 24 * m_w, "witness U shape")
+    require(len(wit["V_re"]) == len(wit["V_im"]) == 24 * m_w, "witness V shape")
+    u_orth = orthonorm_err(wit["U_re"], wit["U_im"], 24, m_w)
+    v_orth = orthonorm_err(wit["V_re"], wit["V_im"], 24, m_w)
+    require(u_orth < 1e-11 and v_orth < 1e-10, f"witness orthonorm err U={u_orth} V={v_orth}")
+    require(abs(wit["exact_Ez"] - rw_ref["final_Ez"]) < 1e-11, "witness exact_Ez mismatch")
+    require(abs(wit["exact_Ex"] - rw_ref["final_Ex"]) < 1e-11, "witness exact_Ex mismatch")
+    require(max(abs(x) for x in wit["exact_mz"]) < 1e-12, "witness exact_mz nonzero")
+    tc24_ref = next(row for row in rw_ref["trunc_curve"] if row["chi"] == 24)
+    sig_w = [math.sqrt(ev) for ev in evals_w]
+    sn_w = math.sqrt(sum(evals_w))
+    res_s24 = eval_schmidt_state(wit, [s / sn_w for s in sig_w], [0.0] * 24)
+    require(abs(res_s24["infid"] - tc24_ref["infid"]) < 1e-11, "witness s24 infid mismatch")
+    require(abs(res_s24["czz"] - tc24_ref["czz_err"]) < 1e-10, "witness s24 czz mismatch")
+    require(abs(res_s24["edge"] - tc24_ref["edge_czz_err"]) < 1e-10, "witness s24 edge mismatch")
+    require(abs(res_s24["mx"] - tc24_ref["mx_err"]) < 1e-10, "witness s24 mx mismatch")
+    require(abs(res_s24["e_err"] - tc24_ref["e_err"]) < 1e-10, "witness s24 e_err mismatch")
+    require(res_s24["czz"] > 1e-3, "expected Schmidt-24 czz_err > 1e-3")
+
+    res_wczz = eval_schmidt_state(wit, wit["w_czz_re"], wit["w_czz_im"])
+    require(abs(res_wczz["wn2"] - 1.0) < 1e-12 and abs(res_wczz["n2"] - 1.0) < 1e-10, "w_czz norm")
+    require(res_wczz["czz"] < 1e-3, f"w_czz max_czz_err={res_wczz['czz']} >= 1e-3")
+    require(res_wczz["infid"] > 1e-3, "expected w_czz infid > 1e-3")
+
+    res_wall = eval_schmidt_state(wit, wit["w_all_re"], wit["w_all_im"])
+    require(abs(res_wall["wn2"] - 1.0) < 1e-12 and abs(res_wall["n2"] - 1.0) < 1e-10, "w_all norm")
+    require(max(res_wall["czz"], res_wall["edge"], res_wall["mx"], res_wall["mz"], res_wall["e_err"]) < 1e-3,
+            f"w_all observable >= 1e-3: {res_wall}")
+    require(res_wall["infid"] > 1e-3, "expected w_all infid > 1e-3")
+
     if not quiet:
         pr = prod["runs"]
         sr = sabl["runs"]
-        print(f"CHECK 1/11 [PASS] Schema, finiteness, counts & MANIFEST ({n_manifest} SHA-256 entries): prod=411, dt_check=28, ablation=97 (72+25), seed_ablation=486, exact_ref=7, smoke=16, pilot=1, orig=411, v1=411")
-        print(f"CHECK 2/11 [PASS] Certified spectral bounds (prod 411): max_herm={max(r['max_hermitian_err'] for r in pr):.3e}, max_tr={max(r['max_trace_err'] for r in pr):.3e}, max_pur={max(r['max_purity_err'] for r in pr):.3e}, max_eig_res={max(r['eig_residual'] for r in pr):.3e}, max_orth={max(r['orthogonality_err'] for r in pr):.3e}, max_proj={max(r['max_projection_err'] for r in pr):.3e}, min_eval={min(r['min_raw_eval'] for r in pr):.3e}")
-        print(f"CHECK 3/11 [PASS] RK4 norm guard & full-rank reconstruction (prod 411 + seed_abl 486): prod_max_norm={v2_max_norm:.4e}, sabl_max_norm={max(r['max_norm_err'] for r in sr):.4e} (<1e-4), max_full_rank_err={max(r['trunc_curve'][-1][k] for r in pr+sr for k in ('infid','mz_err','mx_err','czz_err','edge_czz_err','e_err')):.3e}")
-        print(f"CHECK 4/11 [PASS] dt_check O(dt^5) RK4 scaling (7 worst cases, mult=1,2,4,8): norm_ratio(1->4) in [{min_r14:.2f}, {max_r14:.2f}], max|S1(4)-S1(8)|={max_s1_48:.3e}, max|dEz(4)-dEz(8)|/n={max_ez_48:.3e}")
-        print(f"CHECK 5/11 [PASS] Exact stdlib replays: 2q_midpoint_max_diff={d2:.3e}, 8q_trotter2_sym_diff={d8_sym:.3e}, 8q_trotter2_hz0.15_diff={d8_hz:.3e}")
-        print(f"CHECK 6/11 [PASS] 1D gauge invariance (1d_chain_sg vs 1d_chain_fm): max_diff={max_gauge:.3e}")
-        print(f"CHECK 7/11 [PASS] Z2 parity: prod+sabl max|mz|={max(r['final_max_abs_mz'] for r in pr+sr):.3e} (897/897 chi_mz=[1,1,1,1]); z2_broken_hz0.05 min|mz|={min(r['final_max_abs_mz'] for r in abl_z2b):.4f}, max|mz|={max(r['final_max_abs_mz'] for r in abl_z2b):.4f}")
-        print(f"CHECK 8/11 [PASS] Graph invariants & ablation FM/SG pairs: torus_s0={tor_sg0_16['final_S1']/tor_fm16['final_S1']:.4f}x, torus_s1={tor_sg1_16['final_S1']/tor_fm16['final_S1']:.4f}x, rrg4_s0={r4_sg0_16['final_S1']/r4_fm0_16['final_S1']:.4f}x, rrg4_s1={r4_sg1_16['final_S1']/r4_fm1_16['final_S1']:.4f}x, rrg6_s0={r6_sg0_16['final_S1']/r6_fm0_16['final_S1']:.4f}x; prod 2d/3d SG>FM={prod_frust_gt}/{prod_frust_tot}")
-        print(f"CHECK 9/11 [PASS] Threshold hierarchy (1644 pts): chi_czz_tail>=chi_fid={czz_ge_fid}/1644, chi_edge_czz_tail<=chi_fid={edge_le_fid}/1644, chi_mx_tail<=chi_fid={mx_le_fid}/1644, chi_eng_tail<=chi_fid={eng_le_fid}/1644, chi_eng_first!=tail={eng_fc_ne_tail}/1644 (nonmono e={nonm_e}/411, czz={nonm_czz}/411)")
-        print(f"CHECK 10/11 [PASS] 16-seed n=16 paired ablation (486 runs, 60/60 overlap max_diff={max_ov_diff:.3e}): t_a=16 SG>FM torus={sa_summary[('2d_torus',16.0)][0]}/16 (med={sa_summary[('2d_torus',16.0)][2]:.4f}x, [{sa_summary[('2d_torus',16.0)][3]:.4f},{sa_summary[('2d_torus',16.0)][4]:.4f}]), rrg4={sa_summary[('rrg4',16.0)][0]}/16 (med={sa_summary[('rrg4',16.0)][2]:.4f}x, [{sa_summary[('rrg4',16.0)][3]:.4f},{sa_summary[('rrg4',16.0)][4]:.4f}]), rrg6={sa_summary[('rrg6',16.0)][0]}/16 (med={sa_summary[('rrg6',16.0)][2]:.4f}x, [{sa_summary[('rrg6',16.0)][3]:.4f},{sa_summary[('rrg6',16.0)][4]:.4f}])")
-        print(f"CHECK 11/11 [PASS] Archived audit (orig->v1->v2): ql_warnings={len(ql_lines)} (l0={ql_hist['0']},l1={ql_hist['1']},l2={ql_hist['2']},l3={ql_hist['3']}), masked_zero_czz={len(masked)} (max={masked[0][0]:.3e}), orig_vs_v1|dS1|={max_ds1_o1:.3e}, v1_vs_v2 norm={v1_max_norm/v2_max_norm:.1f}x |dS1|={max_ds1_12:.3e} |dEz|/n={max_dez_12:.3e} |d_inf|={max_dinf_12:.3e}, jump_chi_eng=2->96 (v1_ne={v1_eng_ne}/1644), doublet_dczz={d_dbl_czz:.3e}, pilot_diff={d_pilot:.3e}")
-        print("VERDICT: PASS (11/11 checks)")
+        print(f"CHECK 1/12 [PASS] Schema, finiteness, counts & MANIFEST ({n_manifest} SHA-256 entries): prod=411, dt_check=28, ablation=97 (72+25), seed_ablation=486, exact_ref=7, smoke=16, pilot=1, orig=411, v1=411, reweight_witness=1")
+        print(f"CHECK 2/12 [PASS] Certified spectral bounds (prod 411): max_herm={max(r['max_hermitian_err'] for r in pr):.3e}, max_tr={max(r['max_trace_err'] for r in pr):.3e}, max_pur={max(r['max_purity_err'] for r in pr):.3e}, max_eig_res={max(r['eig_residual'] for r in pr):.3e}, max_orth={max(r['orthogonality_err'] for r in pr):.3e}, max_proj={max(r['max_projection_err'] for r in pr):.3e}, min_eval={min(r['min_raw_eval'] for r in pr):.3e}")
+        print(f"CHECK 3/12 [PASS] RK4 norm guard & full-rank reconstruction (prod 411 + seed_abl 486): prod_max_norm={v2_max_norm:.4e}, sabl_max_norm={max(r['max_norm_err'] for r in sr):.4e} (<1e-4), max_full_rank_err={max(r['trunc_curve'][-1][k] for r in pr+sr for k in ('infid','mz_err','mx_err','czz_err','edge_czz_err','e_err')):.3e}")
+        print(f"CHECK 4/12 [PASS] dt_check O(dt^5) RK4 scaling (7 worst cases, mult=1,2,4,8): norm_ratio(1->4) in [{min_r14:.2f}, {max_r14:.2f}], max|S1(4)-S1(8)|={max_s1_48:.3e}, max|dEz(4)-dEz(8)|/n={max_ez_48:.3e}")
+        print(f"CHECK 5/12 [PASS] Exact stdlib replays: 2q_midpoint_max_diff={d2:.3e}, 8q_trotter2_sym_diff={d8_sym:.3e}, 8q_trotter2_hz0.15_diff={d8_hz:.3e}")
+        print(f"CHECK 6/12 [PASS] 1D gauge invariance (1d_chain_sg vs 1d_chain_fm): max_diff={max_gauge:.3e}")
+        print(f"CHECK 7/12 [PASS] Z2 parity: prod+sabl max|mz|={max(r['final_max_abs_mz'] for r in pr+sr):.3e} (897/897 chi_mz=[1,1,1,1]); z2_broken_hz0.05 min|mz|={min(r['final_max_abs_mz'] for r in abl_z2b):.4f}, max|mz|={max(r['final_max_abs_mz'] for r in abl_z2b):.4f}")
+        print(f"CHECK 8/12 [PASS] Graph invariants & ablation FM/SG pairs: torus_s0={tor_sg0_16['final_S1']/tor_fm16['final_S1']:.4f}x, torus_s1={tor_sg1_16['final_S1']/tor_fm16['final_S1']:.4f}x, rrg4_s0={r4_sg0_16['final_S1']/r4_fm0_16['final_S1']:.4f}x, rrg4_s1={r4_sg1_16['final_S1']/r4_fm1_16['final_S1']:.4f}x, rrg6_s0={r6_sg0_16['final_S1']/r6_fm0_16['final_S1']:.4f}x; prod 2d/3d SG>FM={prod_frust_gt}/{prod_frust_tot}")
+        print(f"CHECK 9/12 [PASS] Threshold hierarchy (1644 pts): chi_czz_tail>=chi_fid={czz_ge_fid}/1644, chi_edge_czz_tail<=chi_fid={edge_le_fid}/1644, chi_mx_tail<=chi_fid={mx_le_fid}/1644, chi_eng_tail<=chi_fid={eng_le_fid}/1644, chi_eng_first!=tail={eng_fc_ne_tail}/1644 (nonmono e={nonm_e}/411, czz={nonm_czz}/411)")
+        print(f"CHECK 10/12 [PASS] 16-seed n=16 paired ablation (486 runs, 60/60 overlap max_diff={max_ov_diff:.3e}): t_a=16 SG>FM torus={sa_summary[('2d_torus',16.0)][0]}/16 (med={sa_summary[('2d_torus',16.0)][2]:.4f}x, [{sa_summary[('2d_torus',16.0)][3]:.4f},{sa_summary[('2d_torus',16.0)][4]:.4f}]), rrg4={sa_summary[('rrg4',16.0)][0]}/16 (med={sa_summary[('rrg4',16.0)][2]:.4f}x, [{sa_summary[('rrg4',16.0)][3]:.4f},{sa_summary[('rrg4',16.0)][4]:.4f}]), rrg6={sa_summary[('rrg6',16.0)][0]}/16 (med={sa_summary[('rrg6',16.0)][2]:.4f}x, [{sa_summary[('rrg6',16.0)][3]:.4f},{sa_summary[('rrg6',16.0)][4]:.4f}])")
+        print(f"CHECK 11/12 [PASS] Archived audit (orig->v1->v2): ql_warnings={len(ql_lines)} (l0={ql_hist['0']},l1={ql_hist['1']},l2={ql_hist['2']},l3={ql_hist['3']}), masked_zero_czz={len(masked)} (max={masked[0][0]:.3e}), orig_vs_v1|dS1|={max_ds1_o1:.3e}, v1_vs_v2 norm={v1_max_norm/v2_max_norm:.1f}x |dS1|={max_ds1_12:.3e} |dEz|/n={max_dez_12:.3e} |d_inf|={max_dinf_12:.3e}, jump_chi_eng=2->96 (v1_ne={v1_eng_ne}/1644), doublet_dczz={d_dbl_czz:.3e}, pilot_diff={d_pilot:.3e}")
+        print(f"CHECK 12/12 [PASS] Rank-24 re-weighting witness (3d_cubic_fm, n=16, t_a=1, eps=1e-3, chi_czz=48): orth=({u_orth:.2e},{v_orth:.2e}), s24_czz={res_s24['czz']:.3e}, w_czz=(czz={res_wczz['czz']:.3e}, edge={res_wczz['edge']:.3e}, e_err={res_wczz['e_err']:.3e}, inf={res_wczz['infid']:.3e}), w_all=(czz={res_wall['czz']:.3e}, edge={res_wall['edge']:.3e}, mx={res_wall['mx']:.3e}, e_err={res_wall['e_err']:.3e}, mz={res_wall['mz']:.2e}, inf={res_wall['infid']:.3e})")
+        print("VERDICT: PASS (12/12 checks)")
 
 
 def refresh_manifest(sub_dir):
@@ -589,6 +738,12 @@ def tamper_test():
         txt = p.read_text(encoding="utf-8")
         p.write_text(("0" if txt[0] != "0" else "1") + txt[1:], encoding="utf-8")
 
+    def shift_witness_weights(o):
+        ev = o["evals"]
+        sn = math.sqrt(sum(ev))
+        o["w_czz_re"] = [math.sqrt(x) / sn for x in ev]
+        o["w_czz_im"] = [0.0] * len(ev)
+
     cases = [
         ("T1_entropy_shift", lambda d: write_mut_gz(d, "results_v2.json.gz", lambda o: o["runs"][0].__setitem__("final_S1", o["runs"][0]["final_S1"] + 0.01))),
         ("T2_eig_residual", lambda d: write_mut_gz(d, "results_v2.json.gz", lambda o: o["runs"][5].__setitem__("eig_residual", 1e-6))),
@@ -603,6 +758,8 @@ def tamper_test():
         ("T11_ql_warning_count", drop_ql_line),
         ("T12_orig_masked_zero", lambda d: write_mut_gz(d, "audit_archive/results_orig.json.gz", lambda o: next(x for x in next(r for r in o["runs"] if r["n"] == 20 and r["topology"] == "2d_grid_sg" and r["seed"] == 1 and r["t_a"] == 1)["trunc_curve"] if x["chi"] == 128).__setitem__("czz_err", 2.22668391099638e-7))),
         ("T13_manifest_sha256", corrupt_manifest),
+        ("T14_reweight_orthonorm", lambda d: write_mut_gz(d, "reweight_witness.json.gz", lambda o: o["U_re"].__setitem__(0, o["U_re"][0] + 0.01))),
+        ("T15_reweight_czz_fail", lambda d: write_mut_gz(d, "reweight_witness.json.gz", shift_witness_weights)),
     ]
     caught = 0
     for label, apply_mut in cases:
